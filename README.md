@@ -6,7 +6,7 @@ A lightweight macOS menu bar app for push-to-talk speech-to-text. Hold a hotkey,
 
 - **Push-to-talk** — Hold `Option + `` ` to dictate into the current field, release to finalize
 - **Live transcript** — Text appears in the target field while speaking; revisions and the final transcript update the same dictated range
-- **Listening pill** — Fixed bars pulse vertically with the current microphone level inside a compact black pill above the Dock
+- **Listening indicator** — On notched MacBooks the notch widens and fixed bars pulse on either side of it with the microphone level; other displays get a translucent pill under the menu bar, clear of the text fields you dictate into
 - **Optional auto-correction** — A saved menu bar/Settings toggle proofreads grammar and obvious recognition mistakes using Apple's on-device model; requires macOS 26+ with Apple Intelligence available
 - **Automatic spacing** — Adds a single separator when appending a new phrase, including immediate follow-up dictations in editors that hide surrounding text
 - **Original recovery** — Copy the most recent uncorrected transcript from the menu bar
@@ -57,9 +57,9 @@ On first launch the app will request:
 
 1. Click the microphone icon in your menu bar to see status and switch models
 2. Place your cursor where you want text inserted
-3. Hold **Option + `` ` ``** and speak — text appears in the focused field, with a waveform pill above the Dock
+3. Hold **Option + `` ` ``** and speak — text appears in the focused field, with a waveform in the notch (or under the menu bar)
 4. Release the hotkey — the text is finalized in place without inserting a second copy
-5. If needed, use **Cancel Dictation** in the menu to stop capture immediately and dismiss the pill
+5. If needed, use **Cancel Dictation** in the menu to stop capture immediately and dismiss the indicator
 6. Enable **Auto-correct Dictation** in the menu bar or Settings to proofread the final transcript (off by default)
 
 Recording follows the shortcut's trigger key using an independent key-state watchdog, so stopping no longer depends on receiving the shortcut's key-up callback. Queued key-down callbacks after release are ignored. Cancelling stops capture immediately and drains pending decoding before allowing another recording.
@@ -114,7 +114,7 @@ Sources/
 │   └── CheckForUpdatesViewModel.swift  # Sparkle update checking
 └── Views/
     ├── SettingsView.swift       # Settings window UI
-    └── ListeningOverlay.swift   # Non-activating listening pill
+    └── ListeningOverlay.swift   # Non-activating listening indicator (notch or floating)
 ```
 
 ## Customization

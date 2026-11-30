@@ -2,17 +2,112 @@ import AppKit
 import ApplicationServices
 import Carbon
 
+/// Editors with "Use smart quotes and dashes" rewrite typed punctuation in place: ' becomes ’
+/// at the same length and caret. Those are the editor's styling of our text, not a user edit.
+enum TypographicEquivalence {
+    static func fold(_ character: Character) -> Character {
+        switch character {
+        case "\u{2018}", "\u{2019}", "\u{201B}": return "'"
+        case "\u{201C}", "\u{201D}", "\u{201F}": return "\""
+        case "\u{2013}": return "-"
+        default: return character
+        }
+    }
+
+    /// NSTextView turns "--" into an em dash, so that one changes length.
+    static func fold(_ text: String) -> String {
+        String(text.map(fold)).replacingOccurrences(of: "\u{2014}", with: "--")
+    }
+
+    static func equivalent(_ lhs: Character, _ rhs: Character) -> Bool {
+        fold(lhs).unicodeScalars.elementsEqual(fold(rhs).unicodeScalars)
+    }
+}
+
 /// A suffix edit in grapheme clusters, so revisions never split an emoji or combining mark.
 struct LiveTextEdit: Equatable {
     let backspaces: Int
     let insertion: String
     let prefixUTF16Count: Int
 
+    /// `previous` is what the field holds, so the kept prefix keeps the editor's own quote style.
     static func between(_ previous: String, and next: String) -> Self {
-        let prefix = String(zip(previous, next).prefix { $0.0.unicodeScalars.elementsEqual($0.1.unicodeScalars) }.map { $0.0 })
+        let prefix = String(zip(previous, next).prefix { TypographicEquivalence.equivalent($0.0, $0.1) }.map { $0.0 })
         return Self(backspaces: previous.count - prefix.count,
                     insertion: String(next.dropFirst(prefix.count)),
                     prefixUTF16Count: prefix.utf16.count)
+    }
+
+    var isEmpty: Bool { backspaces == 0 && insertion.isEmpty }
+
+    func applied(to previous: String) -> String {
+        String(previous.prefix(previous.count - backspaces)) + insertion
+    }
+}
+
+/// Words compared by what was said, ignoring case, punctuation and quote style.
+enum SpokenWords {
+    static func split(_ text: String) -> [(key: String, end: String.Index)] {
+        var words: [(key: String, end: String.Index)] = []
+        var index = text.startIndex
+        while index < text.endIndex {
+            guard !text[index].isWhitespace else { index = text.index(after: index); continue }
+            var key = ""
+            while index < text.endIndex, !text[index].isWhitespace {
+                let character = TypographicEquivalence.fold(text[index])
+                if character.isLetter || character.isNumber { key += character.lowercased() }
+                index = text.index(after: index)
+            }
+            words.append((key, index))
+        }
+        return words
+    }
+}
+
+/// While the user is still speaking, Whisper re-decodes the whole utterance and often restyles
+/// words it already produced ("maybe" → "Maybe,"). Retyping those means hundreds of backspaces
+/// and keystrokes in one burst, which some editors (Amp) mangle. Live updates therefore keep
+/// earlier words that changed only in case or punctuation; the release pass applies the exact text.
+enum LiveRevision {
+    /// The last few words still take restyling live, so sentence endings look right as you speak.
+    static let restyledTailWords = 3
+
+    static func stabilized(current: String, next: String) -> String {
+        let old = SpokenWords.split(current), new = SpokenWords.split(next)
+        var kept = 0
+        while kept < old.count, kept < new.count, old[kept].key == new[kept].key { kept += 1 }
+        kept = min(kept, max(0, old.count - restyledTailWords))
+        guard kept > 0 else { return next }
+        return String(current[..<old[kept - 1].end]) + String(next[new[kept - 1].end...])
+    }
+
+}
+
+/// Where a field first diverged from what we expected, without recording what was said:
+/// letters, digits and whitespace are reported only by class; punctuation by code point.
+struct TextSnapshotDifference: Equatable {
+    let utf16Offset: Int
+    let expected: String
+    let observed: String
+
+    init?(expected: String, observed: String) {
+        let common = zip(expected, observed).prefix { $0.0.unicodeScalars.elementsEqual($0.1.unicodeScalars) }.map { $0.0 }
+        guard common.count < max(expected.count, observed.count) else { return nil }
+        utf16Offset = String(common).utf16.count
+        self.expected = Self.describe(expected.dropFirst(common.count).first)
+        self.observed = Self.describe(observed.dropFirst(common.count).first)
+    }
+
+    private static func describe(_ character: Character?) -> String {
+        guard let character, let scalar = character.unicodeScalars.first else { return "end" }
+        if character.isLetter { return "letter" }
+        if character.isNumber { return "digit" }
+        if character.isWhitespace { return "whitespace" }
+        return String(format: "U+%04X", scalar.value)
+    }
+
+    var fields: [String: String] {
+        ["firstDifferenceUTF16Offset": String(utf16Offset), "expectedCharacter": expected, "observedCharacter": observed]
     }
 }
 
@@ -84,6 +179,25 @@ struct DictationTextBuffer {
         replacedLength = next.utf16.count
         text = next
     }
+
+    /// Accepts the editor restyling this dictation (smart quotes, dashes) only when everything
+    /// outside it is untouched and a collapsed caret still sits at its end.
+    func adopting(_ observed: TextTargetSnapshot) -> DictationTextBuffer? {
+        guard let expected = snapshot.value as NSString?, let actual = observed.value as NSString?,
+              let selection = observed.selection, selection.length == 0 else { return nil }
+        let suffixLength = expected.length - anchor - replacedLength
+        let adoptedLength = actual.length - anchor - suffixLength
+        guard adoptedLength >= 0, selection.location == anchor + adoptedLength,
+              actual.substring(to: anchor) == expected.substring(to: anchor),
+              actual.substring(from: anchor + adoptedLength) == expected.substring(from: anchor + replacedLength) else { return nil }
+        let adopted = actual.substring(with: NSRange(location: anchor, length: adoptedLength))
+        guard adopted != text, TypographicEquivalence.fold(adopted) == TypographicEquivalence.fold(text) else { return nil }
+        var buffer = self
+        buffer.snapshot = observed
+        buffer.replacedLength = adoptedLength
+        buffer.text = adopted
+        return buffer
+    }
 }
 
 enum DirectTextReplacement {
@@ -98,7 +212,7 @@ protocol DictationTextTarget: AnyObject {
     var supportsDirectReplacement: Bool { get }
     func snapshot() -> TextTargetSnapshot
     func replace(range: NSRange, with text: String, restoring selection: NSRange) -> DirectTextReplacement
-    func type(_ edit: LiveTextEdit) -> Bool
+    func type(_ edit: LiveTextEdit) async -> Bool
 }
 
 /// One session owns its inserted text. Finalization reconciles that text rather than pasting again.
@@ -176,15 +290,30 @@ final class LiveTypingSession {
         return target.snapshot() == trackedBuffer.snapshot
     }
 
+    /// `live` updates come from previews while the user is still speaking; they skip restyling
+    /// earlier words (see `LiveRevision`). The final pass and cancellation apply text exactly.
     @discardableResult
-    func update(text: String) async -> Bool {
-        let next = preparedText(text)
+    func update(text: String, live: Bool = false) async -> Bool {
+        var next = preparedText(text)
+        if live {
+            let stabilized = LiveRevision.stabilized(current: currentText, next: next)
+            if stabilized != next {
+                DictationDiagnostics.record("insertion.live.restyleDeferred",
+                    ["deferredBackspaces": String(LiveTextEdit.between(currentText, and: next).backspaces
+                        - LiveTextEdit.between(currentText, and: stabilized).backspaces)])
+                next = stabilized
+            }
+        }
         // The final Whisper pass commonly agrees with the last live preview.  In that
         // case there is nothing left to type, and asking a slow Accessibility client
         // to re-read the field can leave the finishing UI up indefinitely.
-        guard next != currentText else { return true }
+        guard next != currentText, !LiveTextEdit.between(currentText, and: next).isEmpty else { return true }
         guard await confirmCurrentSnapshot() else { return false }
+        // Confirmation can adopt the editor's restyling, so diff against what the field now holds.
+        if live { next = LiveRevision.stabilized(current: currentText, next: next) }
         let edit = LiveTextEdit.between(currentText, and: next)
+        guard !edit.isEmpty else { return true }
+        let resulting = edit.applied(to: currentText)
         if !useKeyboard, target.supportsDirectReplacement, let trackedBuffer,
            let selection = trackedBuffer.snapshot.selection {
             DictationDiagnostics.record("insertion.direct.attempt", ["characters": String(next.count)])
@@ -192,8 +321,12 @@ final class LiveTypingSession {
                                   with: edit.insertion, restoring: selection) {
             case .applied:
                 var expected = trackedBuffer
-                expected.accept(next)
+                expected.accept(resulting)
                 let observed = target.snapshot()
+                if observed != expected.snapshot, let adopted = expected.adopting(observed) {
+                    recordAdoption(expected: expected.snapshot, observed: observed)
+                    expected = adopted
+                }
                 guard observed == expected.snapshot else {
                     DictationDiagnostics.record("insertion.direct.unconfirmed", Self.describe(observed))
                     DictationDiagnostics.record("insertion.direct.expected", Self.describe(expected.snapshot))
@@ -203,7 +336,7 @@ final class LiveTypingSession {
                     return false
                 }
                 self.trackedBuffer = expected
-                currentText = next
+                currentText = expected.text
                 DictationDiagnostics.record("insertion.direct.confirmed")
                 return true
             case .unsupported:
@@ -220,50 +353,76 @@ final class LiveTypingSession {
         let isInitialEmptyCaret = currentText.isEmpty && trackedBuffer?.snapshot.selection == NSRange(location: 0, length: 0)
         DictationDiagnostics.record("insertion.keyboard.attempt", ["backspaces": String(edit.backspaces),
             "characters": String(edit.insertion.count)])
-        guard target.type(edit) else {
+        guard await target.type(edit) else {
             suspend("Keyboard text insertion failed")
             safePasteFallback = currentText.isEmpty && trackedBuffer.map { target.snapshot() == $0.snapshot } == true
             return false
         }
         awaitingInitialKeyboardEcho = isInitialEmptyCaret
-        trackedBuffer?.accept(next)
-        currentText = next
+        trackedBuffer?.accept(resulting)
+        currentText = resulting
         DictationDiagnostics.record("insertion.keyboard.posted")
-        return await confirmCurrentSnapshot()
+        return await confirmCurrentSnapshot(settle: true)
     }
 
     /// Keyboard events and accessibility readback are asynchronous in many editors.
     /// Wait for acknowledgment instead of interpreting a delayed echo as a user edit.
-    private func confirmCurrentSnapshot() async -> Bool {
-        for attempt in 0...5 {
+    /// With `settle`, the field must still match on a second read: an editor that briefly shows
+    /// our text and then rewrites it from stale state must stop live typing, not be typed over.
+    private func confirmCurrentSnapshot(settle: Bool = false) async -> Bool {
+        let lastAttempt = 6
+        var matchedOnce = false
+        for attempt in 0...lastAttempt {
             guard !Task.isCancelled, suspendedReason == nil else { return false }
             guard target.isFocused else {
                 suspend("The target field lost focus")
                 return false
             }
-            guard let trackedBuffer else { return true }
-            let observed = target.snapshot()
-            if observed == trackedBuffer.snapshot {
-                awaitingInitialKeyboardEcho = false
-                return true
-            }
-            if awaitingInitialKeyboardEcho, !currentText.isEmpty,
-               observed.value == currentText,
-               observed.selection == NSRange(location: currentText.utf16.count, length: 0) {
-                var actual = DictationTextBuffer(snapshot: TextTargetSnapshot(value: "", selection: NSRange(location: 0, length: 0)))!
-                actual.accept(currentText)
-                self.trackedBuffer = actual
-                awaitingInitialKeyboardEcho = false
-                DictationDiagnostics.record("target.emptyBaseline.confirmed", Self.describe(observed))
-                return true
-            }
-            if attempt == 5 {
-                DictationDiagnostics.record("target.snapshot.changed", Self.describe(observed))
-                DictationDiagnostics.record("target.snapshot.expected", Self.describe(trackedBuffer.snapshot))
-                suspend("The target text or cursor changed")
-                return false
+            guard trackedBuffer != nil else { return true }
+            if acknowledge(target.snapshot()) {
+                if !settle || matchedOnce { return true }
+                matchedOnce = true
+            } else {
+                if matchedOnce { DictationDiagnostics.record("target.snapshot.revertedAfterEcho") }
+                matchedOnce = false
+                if attempt == lastAttempt, let trackedBuffer {
+                    let observed = target.snapshot()
+                    DictationDiagnostics.record("target.snapshot.changed", Self.describe(observed)
+                        .merging(Self.difference(expected: trackedBuffer.snapshot, observed: observed)) { $1 })
+                    DictationDiagnostics.record("target.snapshot.expected", Self.describe(trackedBuffer.snapshot))
+                    suspend("The target text or cursor changed")
+                    return false
+                }
             }
             do { try await Task.sleep(for: .milliseconds(40)) } catch { return false }
+        }
+        return false
+    }
+
+    /// Whether the field holds exactly this dictation's text, adopting the editor's own restyling.
+    private func acknowledge(_ observed: TextTargetSnapshot) -> Bool {
+        guard let trackedBuffer else { return true }
+        if observed == trackedBuffer.snapshot {
+            awaitingInitialKeyboardEcho = false
+            return true
+        }
+        if let adopted = trackedBuffer.adopting(observed) {
+            recordAdoption(expected: trackedBuffer.snapshot, observed: observed)
+            self.trackedBuffer = adopted
+            currentText = adopted.text
+            awaitingInitialKeyboardEcho = false
+            return true
+        }
+        if awaitingInitialKeyboardEcho, !currentText.isEmpty, let echoed = observed.value,
+           TypographicEquivalence.fold(echoed) == TypographicEquivalence.fold(currentText),
+           observed.selection == NSRange(location: echoed.utf16.count, length: 0) {
+            var actual = DictationTextBuffer(snapshot: TextTargetSnapshot(value: "", selection: NSRange(location: 0, length: 0)))!
+            actual.accept(echoed)
+            self.trackedBuffer = actual
+            currentText = echoed
+            awaitingInitialKeyboardEcho = false
+            DictationDiagnostics.record("target.emptyBaseline.confirmed", Self.describe(observed))
+            return true
         }
         return false
     }
@@ -274,6 +433,15 @@ final class LiveTypingSession {
             .replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "\r", with: " ")
         return DictationSpacing.prepare(normalized, at: spacingContext,
                                         assumeExistingPrecedingText: assumeExistingPrecedingText)
+    }
+
+    private func recordAdoption(expected: TextTargetSnapshot, observed: TextTargetSnapshot) {
+        DictationDiagnostics.record("insertion.substitution.adopted", Self.difference(expected: expected, observed: observed))
+    }
+
+    private static func difference(expected: TextTargetSnapshot, observed: TextTargetSnapshot) -> [String: String] {
+        guard let expected = expected.value, let observed = observed.value else { return [:] }
+        return TextSnapshotDifference(expected: expected, observed: observed)?.fields ?? [:]
     }
 
     private static func describe(_ snapshot: TextTargetSnapshot) -> [String: String] {
@@ -370,14 +538,14 @@ final class NativeTextTarget: DictationTextTarget {
         return setSelection(selection, on: element) ? .unsupported : .uncertain
     }
 
-    func type(_ edit: LiveTextEdit) -> Bool {
+    func type(_ edit: LiveTextEdit) async -> Bool {
         guard isFocused, let source = CGEventSource(stateID: .privateState) else { return false }
         source.localEventsSuppressionInterval = 0
-        var events: [CGEvent] = []
+        var keystrokes: [[CGEvent]] = []
         for _ in 0..<edit.backspaces {
             guard let down = makeKey(source: source, code: 51, down: true),
                   let up = makeKey(source: source, code: 51, down: false) else { return false }
-            events.append(contentsOf: [down, up])
+            keystrokes.append([down, up])
         }
         // Keep scalar pairs intact when chunking UTF-16 for Quartz text events.
         var chunks: [[UInt16]] = [[]]
@@ -392,11 +560,14 @@ final class NativeTextTarget: DictationTextTarget {
             for event in [down, up] {
                 chunk.withUnsafeBufferPointer { event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
             }
-            events.append(contentsOf: [down, up])
+            keystrokes.append([down, up])
         }
-        // Standard foreground delivery reaches Chromium's editor input handling. The same
-        // application/field focus checks above remain required immediately before posting.
-        for event in events { event.post(tap: .cgSessionEventTap) }
+        // One burst, so the editor applies the whole revision before redrawing. Pacing it
+        // (tried in an earlier build) made every delete-and-retype visibly flash.
+        // Standard foreground delivery reaches Chromium's editor input handling.
+        for keystroke in keystrokes {
+            for event in keystroke { event.post(tap: .cgSessionEventTap) }
+        }
         return true
     }
 

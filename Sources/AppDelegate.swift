@@ -363,7 +363,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
 
     private func publishLiveText(_ text: String) async {
         guard appState.isRecording, !text.isEmpty, text != appState.liveTranscript else { return }
-        let inserted = await liveTyping?.update(text: text)
+        let inserted = await liveTyping?.update(text: text, live: true)
         guard appState.isRecording, !Task.isCancelled else { return }
         appState.liveTranscript = text
         if inserted == false {
@@ -429,8 +429,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
             }
             do {
                 DictationDiagnostics.record("final.decode.begin")
-                let original = try await transcriptionService.transcribe(audio: audio)
-                DictationDiagnostics.record("final.decode.end", ["characters": String(original.count)])
+                let decoded = try await transcriptionService.transcribe(audio: audio)
+                DictationDiagnostics.record("final.decode.end", decoded.summary.merging(["characters": String(decoded.text.count),
+                    "liveCharacters": String(appState.liveTranscript.count)]) { $1 })
+                let reconciled = FinalTranscript.reconcile(final: decoded.text, live: appState.liveTranscript)
+                if reconciled.recoveredWords > 0 {
+                    DictationDiagnostics.record("final.liveTailRecovered", ["words": String(reconciled.recoveredWords)])
+                }
+                let original = reconciled.text
                 try Task.checkCancellation()
                 guard !original.isEmpty else {
                     await liveTyping?.cancel()

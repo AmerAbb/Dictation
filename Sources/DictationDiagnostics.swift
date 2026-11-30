@@ -19,7 +19,7 @@ enum DictationDiagnostics {
         entry["event"] = event
         entry["time"] = String(ProcessInfo.processInfo.systemUptime)
         events.append(entry)
-        if events.count > 80 { events.remove(at: 3) }
+        if events.count > 400 { events.remove(at: 3) }
         guard let data = try? JSONSerialization.data(withJSONObject: events, options: [.prettyPrinted, .sortedKeys]) else { return }
         try? data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)

@@ -11,11 +11,17 @@ private final class TestTextTarget: DictationTextTarget {
     var placeholderValue: String?
     var exposesContext = true
     var delayedEchoReads = 0
+    /// Mimics NSTextView's "Use smart quotes and dashes", which rewrites typed characters in place.
+    var smartQuotes = false
     private var pendingSnapshot: TextTargetSnapshot?
     private var readsRemaining = 0
     var current = TextTargetSnapshot(value: "Before [replace] after", selection: NSRange(location: 7, length: 9))
     var directWrites = 0
     var keyboardWrites = 0
+    var lastKeyboardEdit: LiveTextEdit?
+    /// Mimics an editor that echoes our keys correctly, then rewrites its text from stale state.
+    var corruptAfterFirstEcho: ((inout TextTargetSnapshot) -> Void)?
+    private var corruptionReadsRemaining = -1
     var snapshotReads = 0
 
     func flushEcho() {
@@ -26,6 +32,13 @@ private final class TestTextTarget: DictationTextTarget {
 
     func snapshot() -> TextTargetSnapshot {
         snapshotReads += 1
+        if corruptionReadsRemaining == 0, let corrupt = corruptAfterFirstEcho {
+            corrupt(&current)
+            corruptAfterFirstEcho = nil
+            corruptionReadsRemaining = -1
+        } else if corruptionReadsRemaining > 0 {
+            corruptionReadsRemaining -= 1
+        }
         if pendingSnapshot != nil {
             if readsRemaining > 0 { readsRemaining -= 1 } else { flushEcho() }
         }
@@ -35,8 +48,14 @@ private final class TestTextTarget: DictationTextTarget {
         return snapshot
     }
 
+    private func substituted(_ text: String) -> String {
+        guard smartQuotes else { return text }
+        return text.replacingOccurrences(of: "'", with: "\u{2019}").replacingOccurrences(of: "\"", with: "\u{201D}")
+    }
+
     func replace(range: NSRange, with text: String, restoring selection: NSRange) -> DirectTextReplacement {
         directWrites += 1
+        let text = substituted(text)
         if !ignoreDirectWrites {
             current.value = (current.value! as NSString).replacingCharacters(in: range, with: text)
             if !leaveCaretUnchanged {
@@ -48,13 +67,15 @@ private final class TestTextTarget: DictationTextTarget {
 
     func type(_ edit: LiveTextEdit) -> Bool {
         keyboardWrites += 1
+        lastKeyboardEdit = edit
+        if corruptAfterFirstEcho != nil { corruptionReadsRemaining = 1 }
         let previous = current
         let value = current.value!
         let selection = current.selection!
         var before = String(value.prefix((value as NSString).substring(to: selection.location).count))
         let after = (value as NSString).substring(from: selection.location + selection.length)
         for _ in 0..<edit.backspaces { before.removeLast() }
-        before += edit.insertion
+        before += substituted(edit.insertion)
         current.value = before + after
         current.selection = NSRange(location: before.utf16.count, length: 0)
         if delayedEchoReads > 0 {
@@ -351,4 +372,124 @@ private final class TestTextTarget: DictationTextTarget {
         timestamp: 0, windowNumber: 0, context: nil, characters: "`", charactersIgnoringModifiers: "`",
         isARepeat: false, keyCode: 50))
     #expect(LiveTypingSession.isDictationShortcutKey(backtick))
+}
+
+// Smart quotes rewrite ' as ’ in place: same length, same caret, different text. That used to
+// look like a user edit, stopping live typing mid-sentence and dumping the rest to the clipboard.
+@Test @MainActor func editorSmartQuotesDoNotSuspendLiveTyping() async {
+    let target = TestTextTarget()
+    target.smartQuotes = true
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "it's"))
+    #expect(await session.update(text: "it's not \"done\""))
+    #expect(await session.update(text: "It's not \"done\" yet"))
+    #expect(target.current.value == "Before It\u{2019}s not \u{201D}done\u{201D} yet after")
+    #expect(session.suspendedReason == nil)
+}
+
+@Test @MainActor func smartQuotedTextIsNotRetypedOnLaterRevisions() async {
+    let target = TestTextTarget()
+    target.smartQuotes = true
+    target.supportsDirectReplacement = false
+    target.current = TextTargetSnapshot(value: "", selection: NSRange(location: 0, length: 0))
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "don't stop"))
+    let writes = target.keyboardWrites
+    #expect(await session.update(text: "don't stop now"))
+    #expect(target.current.value == "don\u{2019}t stop now")
+    // The final pass agrees with the field apart from the editor's own quote style.
+    #expect(await session.update(text: "don't stop now"))
+    #expect(target.keyboardWrites == writes + 1)
+}
+
+@Test @MainActor func smartQuotesDuringDirectReplacementAreAccepted() async {
+    let target = TestTextTarget()
+    target.smartQuotes = true
+    let session = LiveTypingSession(target: target, preferKeyboard: false)
+    #expect(await session.update(text: "we're here"))
+    #expect(await session.update(text: "we're here now"))
+    #expect(target.current.value == "Before we\u{2019}re here now after")
+    #expect(session.suspendedReason == nil)
+}
+
+@Test @MainActor func realEditsInsideTheDictatedRangeStillSuspend() async {
+    let target = TestTextTarget()
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "Hello"))
+    target.current.value = "Before Jello after"
+    #expect(await session.update(text: "Hello there") == false)
+    #expect(session.suspendedReason != nil)
+}
+
+@Test @MainActor func editsOutsideTheDictatedRangeStillSuspendEvenWithSmartQuotes() async {
+    let target = TestTextTarget()
+    target.smartQuotes = true
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "it's"))
+    target.current.value = "Before it\u{2019}s after!"
+    #expect(await session.update(text: "it's here") == false)
+    #expect(session.suspendedReason != nil)
+}
+
+@Test func typographicFoldingTreatsSmartAndStraightQuotesAsEqual() {
+    let edit = LiveTextEdit.between("it\u{2019}s \u{201C}ok\u{201D}", and: "it's \"ok\" now")
+    #expect(edit.backspaces == 0)
+    #expect(edit.insertion == " now")
+    #expect(edit.applied(to: "it\u{2019}s \u{201C}ok\u{201D}") == "it\u{2019}s \u{201C}ok\u{201D} now")
+    #expect(LiveTextEdit.between("can't", and: "cant").backspaces == 2)
+}
+
+@Test func snapshotMismatchDiagnosticsNameOnlyTheDifferingCharacterClass() {
+    let quote = TextSnapshotDifference(expected: "Before it's", observed: "Before it\u{2019}s")
+    #expect(quote?.utf16Offset == 9)
+    #expect(quote?.expected == "U+0027")
+    #expect(quote?.observed == "U+2019")
+    let letters = TextSnapshotDifference(expected: "Hello", observed: "Jello")
+    #expect(letters?.expected == "letter")
+    #expect(letters?.observed == "letter")
+    #expect(TextSnapshotDifference(expected: "same", observed: "same") == nil)
+    let truncated = TextSnapshotDifference(expected: "abc", observed: "ab")
+    #expect(truncated?.observed == "end")
+}
+
+// Whisper re-decodes the whole utterance on every preview and restyles words it already gave
+// ("maybe" → "Maybe,"). Retyping those meant 100+ backspaces in a burst, which Amp mangled.
+@Test func liveRevisionsKeepEarlierWordsThatOnlyChangedCaseOrPunctuation() {
+    let current = " maybe the top hundred songs currently or"
+    let next = " Maybe, the top 100 songs, currently or historically"
+    // "hundred" → "100" is a real change, so typing resumes from there.
+    #expect(LiveRevision.stabilized(current: current, next: next) == " maybe the top 100 songs, currently or historically")
+    let cosmetic = LiveRevision.stabilized(current: " we could do a game where users get",
+                                           next: " We could do a game, where users get a song")
+    #expect(cosmetic == " we could do a game where users get a song")
+}
+
+@Test func liveRevisionsStillRestyleTheLastFewWords() {
+    #expect(LiveRevision.stabilized(current: " one two three four five", next: " one two three Four five.") == " one two three Four five.")
+    #expect(LiveRevision.stabilized(current: " we need hist", next: " we need historically") == " we need historically")
+    #expect(LiveRevision.stabilized(current: "", next: "Hello") == "Hello")
+    #expect(LiveRevision.stabilized(current: " a b c d e f", next: " x b c d e f") == " x b c d e f")
+}
+
+@Test @MainActor func liveUpdatesDoNotRetypeEarlierRestyledWordsButTheFinalPassDoes() async {
+    let target = TestTextTarget()
+    target.supportsDirectReplacement = false
+    target.current = TextTargetSnapshot(value: "", selection: NSRange(location: 0, length: 0))
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "maybe the top hundred songs currently", live: true))
+    #expect(await session.update(text: "Maybe, the top hundred songs currently or historically", live: true))
+    #expect(target.lastKeyboardEdit?.backspaces == 0)
+    #expect(target.current.value == "maybe the top hundred songs currently or historically")
+    #expect(await session.update(text: "Maybe, the top hundred songs currently or historically."))
+    #expect(target.current.value == "Maybe, the top hundred songs currently or historically.")
+}
+
+@Test @MainActor func anEditorThatRewritesItsTextAfterEchoingSuspendsInsteadOfGarbling() async {
+    let target = TestTextTarget()
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "songs"))
+    target.corruptAfterFirstEcho = { $0.value = "Before songsholic currently or his after" }
+    #expect(await session.update(text: "songs currently or historically") == false)
+    #expect(session.suspendedReason != nil)
+    #expect(!session.canPasteFinalText)
 }

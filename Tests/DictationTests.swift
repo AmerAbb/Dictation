@@ -87,7 +87,7 @@ func cachedWhisperModelProducesPreviewAndFinalTail() async throws {
     try await Task.sleep(for: .milliseconds(50))
     pendingPreview.cancel()
     _ = await pendingPreview.result
-    let final = try await service.transcribe(audio: AudioSnapshot(samples: samples, hasSpeech: true))
+    let final = try await service.transcribe(audio: AudioSnapshot(samples: samples, hasSpeech: true)).text
     print("Synthetic speech preview: \(preview)")
     print("Synthetic speech final: \(final)")
     #expect(!preview.isEmpty)
@@ -113,20 +113,34 @@ func localCorrectionRunsOrExplainsUnavailability() async {
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["DICTATION_TEST_PREVIEW"] != nil))
-@MainActor func renderListeningPillForInspection() throws {
+@MainActor func renderListeningIndicatorForInspection() throws {
     _ = NSApplication.shared
     let state = AppState()
     state.state = .recording
-    state.liveTranscript = "We should meet tomorrow afternoon to discuss the project."
-    state.recordingDuration = 12
     state.audioLevels = [Float](repeating: 0, count: 23) + [0.65]
-    let renderer = ImageRenderer(content: ListeningPill(appState: state)
-        .frame(width: 108, height: 60).background(Color.black.opacity(0.8)))
+    let model = ListeningOverlayModel()
+    model.isExpanded = true
+    let notch = NSRect(x: 0, y: 0, width: 185, height: 32)
+    let wing = ListeningOverlay.wingWidth
+    // A light menu bar strip, with the physical notch drawn in for reference.
+    try render(ListeningIndicator(appState: state, model: model, placement: .notch(notch))
+        .frame(width: notch.width + 2 * wing, height: notch.height)
+        .padding(.horizontal, 60).padding(.bottom, 20)
+        .background(alignment: .top) { Color(white: 0.92).frame(height: notch.height) }
+        .background(Color(white: 0.75)),
+        to: "/tmp/dictation-listening-notch.png")
+    try render(ListeningIndicator(appState: state, model: model, placement: .floating)
+        .frame(width: ListeningOverlay.floatingSize.width, height: ListeningOverlay.floatingSize.height)
+        .padding(20).background(Color(white: 0.85)),
+        to: "/tmp/dictation-listening-floating.png")
+}
+
+@MainActor private func render(_ view: some View, to path: String) throws {
+    let renderer = ImageRenderer(content: view)
     renderer.scale = 2
     let cgImage = try #require(renderer.cgImage)
-    let bitmap = NSBitmapImageRep(cgImage: cgImage)
-    let data = try #require(bitmap.representation(using: .png, properties: [:]))
-    try data.write(to: URL(fileURLWithPath: "/tmp/dictation-listening-preview.png"))
+    let data = try #require(NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:]))
+    try data.write(to: URL(fileURLWithPath: path))
 }
 
 @Test func silentPreviewFinishesItsUpdateStreamWithoutLoadingAModel() async throws {
@@ -138,4 +152,56 @@ func localCorrectionRunsOrExplainsUnavailability() async {
     let result = try await decoding
     #expect(count == 0)
     #expect(result.isEmpty)
+}
+
+// Whisper's final pass occasionally ends early on real speech. A 34s dictation lost its last
+// sentence: the live text showed 441 characters, the final pass returned 365 and replaced it.
+@Test func finalPassThatEndsEarlyKeepsTheLiveTail() {
+    let live = "We could do a game where users get a random song, maybe from their likes. Then they guess the artist before the timer runs out and score points"
+    let final = "We could do a game where users get a random song, maybe from their likes."
+    let result = FinalTranscript.reconcile(final: final, live: live)
+    #expect(result.text == "We could do a game where users get a random song, maybe from their likes. Then they guess the artist before the timer runs out and score points")
+    #expect(result.recoveredWords == 13)
+}
+
+@Test func finalPassThatCoversTheLiveTextIsUsedAsIs() {
+    let live = "maybe the top hundred songs currently or"
+    let final = "Maybe the top 100 songs, currently or historically."
+    #expect(FinalTranscript.reconcile(final: final, live: live).text == final)
+    #expect(FinalTranscript.reconcile(final: final, live: live).recoveredWords == 0)
+}
+
+@Test func shortPreviewTailsAreTreatedAsHallucinationsNotRecovered() {
+    let live = "Let's ship it on Monday. Thank you."
+    let final = "Let's ship it on Monday."
+    #expect(FinalTranscript.reconcile(final: final, live: live).text == final)
+}
+
+@Test func anEmptyFinalPassDoesNotEraseARealLiveSentence() {
+    #expect(FinalTranscript.reconcile(final: "", live: "Remind me to call the bank tomorrow").text == "Remind me to call the bank tomorrow")
+    #expect(FinalTranscript.reconcile(final: "", live: "Uh").text == "")
+}
+
+// WhisperKit leaves OpenAI's default non-speech suppression unimplemented, so with music in the
+// room Whisper may answer with ♪ / [Music] instead of words. Those were typed live, then erased.
+@Test func nonSpeechTokensCoverMusicNotesAndBracketedLabels() {
+    let vocabulary = ["♪": [9], " ♪": [10], "[": [11], " [": [12], "(": [13], " (": [14], " -": [15], " '": [16],
+                      "♫": [17, 18], " ♫": [19, 20], "--": [21], " --": [22, 23]]
+    let ids = NonSpeechTokens.ids { vocabulary[$0] ?? [99, 98] }
+    #expect(ids.isSuperset(of: [9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 21]))
+    // Multi-token encodings of ordinary symbols would suppress real word pieces, so they are skipped.
+    #expect(!ids.contains(23))
+    #expect(!ids.contains(98))
+}
+
+@Test func cleanedTranscriptsDropMusicNotes() {
+    #expect(TranscriptText.clean("♪ ♪ ♪") == "")
+    #expect(TranscriptText.clean("♪ Hello there ♫") == "Hello there")
+    #expect(TranscriptText.clean("[Music] Ship it (music playing)") == "Ship it")
+}
+
+@Test func finalDecodeSummaryDistinguishesSilenceFromMusicLabels() {
+    #expect(FinalDecode(raw: " [Music] ♪").summary == ["rawCharacters": "10", "rawNonSpeechOnly": "true"])
+    #expect(FinalDecode(raw: "").summary == ["rawCharacters": "0", "rawNonSpeechOnly": "false"])
+    #expect(FinalDecode(raw: " Hello").text == "Hello")
 }
