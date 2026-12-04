@@ -42,7 +42,12 @@ final class ListeningOverlay {
         let wasVisible = panel.isVisible && model.isExpanded
         if placement != self.placement {
             self.placement = placement
-            panel.contentView = NSHostingView(rootView: ListeningIndicator(appState: appState, model: model, placement: placement))
+            let host = NSHostingView(rootView: ListeningIndicator(appState: appState, model: model, placement: placement))
+            // The panel's frame is set by hand. Left at the default, the hosting view re-derives the
+            // window's min/max size on every audio-level tick, from inside the constraints pass, and
+            // AppKit throws once the passes outnumber the panel's few views.
+            host.sizingOptions = []
+            panel.contentView = host
         }
         panel.setFrame(frame(for: placement, on: screen), display: true)
         panel.orderFrontRegardless()
