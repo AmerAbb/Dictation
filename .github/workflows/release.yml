@@ -31,6 +31,28 @@ jobs:
       - name: Resolve packages
         run: xcodebuild -project Dictation.xcodeproj -scheme Dictation -resolvePackageDependencies
 
+      - name: Import signing certificate
+        # A real certificate, not ad-hoc, so an update keeps the designated
+        # requirement macOS ties privacy grants to: ad-hoc builds lost
+        # microphone access on every update.
+        env:
+          CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(uuidgen)
+          echo "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -f pkcs12 -k "$KEYCHAIN"
+          rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          # "Apple Development" alone picks the identity, so it must be the only one.
+          count=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -c "Apple Development" || true)
+          [[ "$count" == 1 ]] || { echo "::error::Expected 1 Apple Development identity, found $count"; exit 1; }
+
       - name: Build archive
         run: |
           xcodebuild archive \
@@ -38,7 +60,9 @@ jobs:
             -scheme Dictation \
             -configuration Release \
             -archivePath build/Dictation.xcarchive \
-            CODE_SIGN_IDENTITY="-"
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="Apple Development" \
+            DEVELOPMENT_TEAM=86Z76BBX82
 
       - name: Export app
         run: |
@@ -48,9 +72,9 @@ jobs:
             -exportOptionsPlist ExportOptions.plist
 
       - name: Zip app
-        run: |
-          cd build/export
-          zip -r ../../Dictation.zip Dictation.app
+        # ditto, not zip -r: zip flattens the symlinks inside Sparkle.framework,
+        # which breaks the now-real signature.
+        run: ditto -c -k --sequesterRsrc --keepParent build/export/Dictation.app Dictation.zip
 
       - name: Download Sparkle
         run: |
