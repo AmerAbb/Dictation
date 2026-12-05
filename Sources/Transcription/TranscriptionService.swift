@@ -79,25 +79,15 @@ enum FinalTranscript {
         guard liveWords.count > alignmentWords, finalWords.count >= alignmentWords else { return (final, 0) }
         let liveKeys = liveWords.map(\.key), finalKeys = finalWords.map(\.key)
         let liveEnding = Array(liveKeys.suffix(alignmentWords))
-        if lastMatch(of: liveEnding, in: finalKeys, from: max(0, finalKeys.count - finalTailSearchWords)) != nil {
+        if SpokenWords.lastMatch(of: liveEnding, in: finalKeys, from: max(0, finalKeys.count - finalTailSearchWords)) != nil {
             return (final, 0)
         }
         // Where the final pass stopped, located within the live text.
-        guard let end = lastMatch(of: Array(finalKeys.suffix(alignmentWords)), in: liveKeys, from: 0) else { return (final, 0) }
+        guard let end = SpokenWords.lastMatch(of: Array(finalKeys.suffix(alignmentWords)), in: liveKeys, from: 0) else { return (final, 0) }
         let missing = liveKeys.count - 1 - end
         guard missing >= minimumRecoveredWords else { return (final, 0) }
         let tail = live[liveWords[end].end...].trimmingCharacters(in: .whitespacesAndNewlines)
         return (final + " " + tail, missing)
-    }
-
-    /// Index of the last word of the last occurrence of `pattern` starting at or after `start`.
-    private static func lastMatch(of pattern: [String], in words: [String], from start: Int) -> Int? {
-        guard !pattern.isEmpty, words.count >= pattern.count else { return nil }
-        for first in stride(from: words.count - pattern.count, through: start, by: -1)
-        where Array(words[first..<first + pattern.count]) == pattern {
-            return first + pattern.count - 1
-        }
-        return nil
     }
 }
 

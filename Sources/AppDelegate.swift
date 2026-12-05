@@ -459,11 +459,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                 }
                 appState.lastTranscription = text
                 let pasteResult: String
+                var clipboardFallback = false
                 if let liveTyping {
                     DictationDiagnostics.record("final.insertion.begin", ["characters": String(text.count)])
-                    let inserted = await liveTyping.update(text: text)
+                    var inserted = await liveTyping.update(text: text)
                     DictationDiagnostics.record("final.insertion.end", ["inserted": String(inserted)])
                     try Task.checkCancellation()
+                    if !inserted, liveTyping.canRepair {
+                        DictationDiagnostics.record("final.repair.begin")
+                        inserted = await liveTyping.repair(text: text)
+                        DictationDiagnostics.record("final.repair.end", ["repaired": String(inserted)])
+                        try Task.checkCancellation()
+                    }
                     if inserted {
                         if let activeTargetPID {
                             lastCompletedInsertion = (activeTargetPID, Date())
@@ -475,13 +482,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
                     } else {
                         DictationDiagnostics.record("final.clipboard.fallback", ["reason": liveTyping.suspendedReason ?? "target unavailable"])
                         pasteService.copy(text: text)
-                        pasteResult = "Copied to clipboard: \(liveTyping.suspendedReason ?? "target unavailable")"
+                        clipboardFallback = true
+                        pasteResult = "Couldn't finish typing (\(liveTyping.suspendedReason ?? "target unavailable")); full transcript copied, press ⌘V"
                     }
                 } else {
                     pasteResult = pasteService.paste(text: text)
                 }
                 let preview = text.count > 50 ? String(text.prefix(50)) + "…" : text
-                finish(status: [correctionNotice, pasteResult, preview].compactMap { $0 }.joined(separator: " | "))
+                let status = [correctionNotice, pasteResult, preview].compactMap { $0 }.joined(separator: " | ")
+                if clipboardFallback {
+                    finishWithWarning(status: status)
+                } else {
+                    finish(status: status)
+                }
                 updateCorrectionMenu()
             } catch is CancellationError {
                 return
@@ -502,6 +515,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDele
         listeningOverlay.hide()
         updateIcon()
         updateStatusText(status)
+    }
+
+    /// The field may hold only part of the dictation, so flash the indicator red rather than
+    /// letting the overlay disappear as if everything was typed. The status keeps the reason.
+    private func finishWithWarning(status: String) {
+        finish(status: status)
+        errorResetTask?.cancel()
+        appState.state = .error(status)
+        updateIcon()
+        listeningOverlay.show(appState: appState)
+        errorResetTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(4)) } catch { return }
+            guard let self, !Task.isCancelled, case .error = self.appState.state else { return }
+            self.appState.state = .idle
+            self.listeningOverlay.hide()
+            self.updateIcon()
+        }
     }
 
     private func showError(_ message: String) {

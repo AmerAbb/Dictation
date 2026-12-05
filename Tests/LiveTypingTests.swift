@@ -19,6 +19,9 @@ private final class TestTextTarget: DictationTextTarget {
     var directWrites = 0
     var keyboardWrites = 0
     var lastKeyboardEdit: LiveTextEdit?
+    var keyboardEdits: [LiveTextEdit] = []
+    /// Mimics Amp dropping or garbling part of a keystroke burst: applied once, after the next write.
+    var mangleNextKeyboardWrite: ((inout TextTargetSnapshot) -> Void)?
     /// Mimics an editor that echoes our keys correctly, then rewrites its text from stale state.
     var corruptAfterFirstEcho: ((inout TextTargetSnapshot) -> Void)?
     private var corruptionReadsRemaining = -1
@@ -68,6 +71,7 @@ private final class TestTextTarget: DictationTextTarget {
     func type(_ edit: LiveTextEdit) -> Bool {
         keyboardWrites += 1
         lastKeyboardEdit = edit
+        keyboardEdits.append(edit)
         if corruptAfterFirstEcho != nil { corruptionReadsRemaining = 1 }
         let previous = current
         let value = current.value!
@@ -78,6 +82,10 @@ private final class TestTextTarget: DictationTextTarget {
         before += substituted(edit.insertion)
         current.value = before + after
         current.selection = NSRange(location: before.utf16.count, length: 0)
+        if let mangle = mangleNextKeyboardWrite {
+            mangle(&current)
+            mangleNextKeyboardWrite = nil
+        }
         if delayedEchoReads > 0 {
             pendingSnapshot = current
             current = previous
@@ -492,4 +500,97 @@ private final class TestTextTarget: DictationTextTarget {
     #expect(await session.update(text: "songs currently or historically") == false)
     #expect(session.suspendedReason != nil)
     #expect(!session.canPasteFinalText)
+}
+
+// Session logs showed Amp mangling a 117-backspace live retype after Whisper revised an early
+// word. While speaking, revisions that reach far back wait for the release pass instead.
+@Test func liveRevisionsNeverRetypeFarBackWhileSpeaking() {
+    let current = " we want to ship the dictation fix today and then look at the overlay next week"
+    let next = " We want to fix the dictation bug today and then look at the overlay next week before Friday"
+    let stabilized = LiveRevision.stabilized(current: current, next: next)
+    #expect(stabilized == current + " before Friday")
+    #expect(LiveTextEdit.between(current, and: stabilized).backspaces <= LiveRevision.maxLiveBackspaces)
+}
+
+@Test func farBackRevisionsStillReviseTheLastWordsOnceAligned() {
+    let current = " we want to ship the dictation fix today and then look at the overlay next weak"
+    let next = " We want to fix the dictation bug today and then look at the overlay next week, before Friday"
+    #expect(LiveRevision.stabilized(current: current, next: next)
+        == " we want to ship the dictation fix today and then look at the overlay next week, before Friday")
+}
+
+@Test func farBackRevisionsWithNoSharedEndingWaitForALaterPreview() {
+    let current = " we want to ship the dictation fix today and then look at the overlay next week"
+    let next = " Totally different words that share nothing with what was typed during this preview"
+    #expect(LiveRevision.stabilized(current: current, next: next) == current)
+}
+
+// One 159-backspace burst at release left Amp 122 characters short of the transcript.
+@Test @MainActor func largeRevisionsAreTypedInSmallConfirmedSteps() async {
+    let target = TestTextTarget()
+    target.supportsDirectReplacement = false
+    target.current = TextTargetSnapshot(value: "", selection: NSRange(location: 0, length: 0))
+    let session = LiveTypingSession(target: target)
+    let body = String(repeating: "alpha beta gamma delta ", count: 8)
+    #expect(await session.update(text: "So " + body))
+    #expect(await session.update(text: "And " + body + "done."))
+    #expect(target.current.value == "And " + body + "done.")
+    #expect(target.keyboardEdits.count > 2)
+    for edit in target.keyboardEdits {
+        #expect(edit.backspaces <= LiveTypingSession.maxBurstBackspaces)
+        #expect(edit.insertion.count <= LiveTypingSession.maxBurstCharacters)
+    }
+}
+
+@MainActor private func mangledSession(directReplacement: Bool) async -> (TestTextTarget, LiveTypingSession) {
+    let target = TestTextTarget()
+    target.supportsDirectReplacement = directReplacement
+    target.current = TextTargetSnapshot(value: "Before  after", selection: NSRange(location: 7, length: 0))
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "Hello there"))
+    target.mangleNextKeyboardWrite = {
+        $0.value = "Before Hello thxre frend after"
+        $0.selection = NSRange(location: "Before Hello thxre frend".utf16.count, length: 0)
+    }
+    #expect(await session.update(text: "Hello there friend") == false)
+    return (target, session)
+}
+
+// The field held a damaged copy of the dictation and the full text only reached the clipboard.
+@Test @MainActor func releaseRepairsADictationTheEditorMangled() async {
+    let (target, session) = await mangledSession(directReplacement: true)
+    #expect(session.canRepair)
+    #expect(await session.repair(text: "Hello there friend."))
+    #expect(target.current.value == "Before Hello there friend. after")
+    #expect(session.suspendedReason == nil)
+}
+
+@Test @MainActor func repairFallsBackToKeysWhenTheCaretIsAtTheDictationEnd() async {
+    let (target, session) = await mangledSession(directReplacement: false)
+    let writes = target.keyboardWrites
+    #expect(await session.repair(text: "Hello there friend."))
+    #expect(target.current.value == "Before Hello there friend. after")
+    #expect(target.keyboardWrites > writes)
+}
+
+@Test @MainActor func repairDoesNotTypeWhenTheCaretIsElsewhere() async {
+    let (target, session) = await mangledSession(directReplacement: false)
+    target.current.selection = NSRange(location: 2, length: 0)
+    #expect(await session.repair(text: "Hello there friend.") == false)
+    #expect(target.current.value == "Before Hello thxre frend after")
+}
+
+@Test @MainActor func repairNeverOverwritesAfterTheUserTypedOrClicked() async {
+    let (target, session) = await mangledSession(directReplacement: true)
+    session.suspend("Typing or cursor movement interrupted live insertion", byUser: true)
+    #expect(!session.canRepair)
+    #expect(await session.repair(text: "Hello there friend.") == false)
+    #expect(target.current.value == "Before Hello thxre frend after")
+}
+
+@Test @MainActor func repairRefusesWhenTextOutsideTheDictationChanged() async {
+    let (target, session) = await mangledSession(directReplacement: true)
+    target.current.value = "Bxfore Hello thxre frend after"
+    #expect(await session.repair(text: "Hello there friend.") == false)
+    #expect(target.current.value == "Bxfore Hello thxre frend after")
 }

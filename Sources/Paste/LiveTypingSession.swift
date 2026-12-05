@@ -62,25 +62,57 @@ enum SpokenWords {
         }
         return words
     }
+
+    /// Index of the last word of the last occurrence of `pattern` starting at or after `start`.
+    static func lastMatch(of pattern: [String], in words: [String], from start: Int = 0) -> Int? {
+        guard !pattern.isEmpty, words.count >= pattern.count, start <= words.count - pattern.count else { return nil }
+        for first in stride(from: words.count - pattern.count, through: max(0, start), by: -1)
+        where Array(words[first..<first + pattern.count]) == pattern {
+            return first + pattern.count - 1
+        }
+        return nil
+    }
 }
 
 /// While the user is still speaking, Whisper re-decodes the whole utterance and often restyles
-/// words it already produced ("maybe" → "Maybe,"). Retyping those means hundreds of backspaces
-/// and keystrokes in one burst, which some editors (Amp) mangle. Live updates therefore keep
-/// earlier words that changed only in case or punctuation; the release pass applies the exact text.
+/// words it already produced ("maybe" → "Maybe,") or swaps an earlier word outright. Retyping
+/// from there means a burst of 100+ backspaces and keystrokes, which some editors (Amp) mangle:
+/// they drop part of it, and the field ends up with a damaged copy of the dictation. Live updates
+/// therefore keep earlier words and only revise near the end; the release pass applies the exact text.
 enum LiveRevision {
     /// The last few words still take restyling live, so sentence endings look right as you speak.
     static let restyledTailWords = 3
+    /// Live revisions never delete more than this; Amp handled ~70 and mangled 117 and 159.
+    static let maxLiveBackspaces = 32
+    /// Words that must line up before new speech is appended after a far-back revision.
+    static let alignmentWords = 2
 
     static func stabilized(current: String, next: String) -> String {
         let old = SpokenWords.split(current), new = SpokenWords.split(next)
         var kept = 0
         while kept < old.count, kept < new.count, old[kept].key == new[kept].key { kept += 1 }
         kept = min(kept, max(0, old.count - restyledTailWords))
-        guard kept > 0 else { return next }
-        return String(current[..<old[kept - 1].end]) + String(next[new[kept - 1].end...])
+        let candidate = kept > 0 ? String(current[..<old[kept - 1].end]) + String(next[new[kept - 1].end...]) : next
+        guard LiveTextEdit.between(current, and: candidate).backspaces > maxLiveBackspaces else { return candidate }
+        return continuation(of: current, old: old, in: next, new: new) ?? current
     }
 
+    /// Whisper revised a word too far back to retype live: keep what is typed and append only the
+    /// words heard after its ending, allowing the last few words to change. With no shared ending,
+    /// leave the field alone until a later preview lines up.
+    private static func continuation(of current: String, old: [(key: String, end: String.Index)],
+                                     in next: String, new: [(key: String, end: String.Index)]) -> String? {
+        let newKeys = new.map(\.key)
+        for revisedTail in 0...restyledTailWords {
+            let last = old.count - 1 - revisedTail
+            guard last >= alignmentWords - 1 else { return nil }
+            let ending = old[(last - alignmentWords + 1)...last].map(\.key)
+            guard let match = SpokenWords.lastMatch(of: ending, in: newKeys) else { continue }
+            let result = String(current[..<old[last].end]) + String(next[new[match].end...])
+            if LiveTextEdit.between(current, and: result).backspaces <= maxLiveBackspaces { return result }
+        }
+        return nil
+    }
 }
 
 /// Where a field first diverged from what we expected, without recording what was said:
@@ -180,6 +212,25 @@ struct DictationTextBuffer {
         text = next
     }
 
+    /// UTF-16 offset just past this dictation's text.
+    var end: Int { anchor + replacedLength }
+
+    /// Takes whatever the field now holds between the untouched text before and after this
+    /// dictation as its text, however an editor damaged it. Nil if anything around it changed.
+    func rebased(on observed: TextTargetSnapshot) -> DictationTextBuffer? {
+        guard let expected = snapshot.value as NSString?, let actual = observed.value as NSString?,
+              observed.selection != nil else { return nil }
+        let suffixLength = expected.length - anchor - replacedLength
+        let ownedLength = actual.length - anchor - suffixLength
+        guard ownedLength >= 0, actual.substring(to: anchor) == expected.substring(to: anchor),
+              actual.substring(from: anchor + ownedLength) == expected.substring(from: anchor + replacedLength) else { return nil }
+        var buffer = self
+        buffer.snapshot = observed
+        buffer.replacedLength = ownedLength
+        buffer.text = actual.substring(with: NSRange(location: anchor, length: ownedLength))
+        return buffer
+    }
+
     /// Accepts the editor restyling this dictation (smart quotes, dashes) only when everything
     /// outside it is untouched and a collapsed caret still sits at its end.
     func adopting(_ observed: TextTargetSnapshot) -> DictationTextBuffer? {
@@ -228,7 +279,13 @@ final class LiveTypingSession {
     private var inputMonitor: Any?
     private var safePasteFallback = false
     private var awaitingInitialKeyboardEcho = false
+    /// Repairs fix an editor's own damage, never text after the user typed or clicked.
+    private var interruptedByUser = false
     private(set) var suspendedReason: String?
+
+    /// Bursts above these got mangled by Amp, so larger edits are typed in confirmed steps.
+    static let maxBurstBackspaces = LiveRevision.maxLiveBackspaces
+    static let maxBurstCharacters = 60
 
     init(target: any DictationTextTarget, preferKeyboard: Bool = true,
          assumeExistingPrecedingText: Bool = false) {
@@ -266,7 +323,7 @@ final class LiveTypingSession {
             Task { @MainActor [weak self] in
                 DictationDiagnostics.record("input.observed", ["eventType": eventType,
                     "isShortcutKey": String(isShortcutKey)])
-                self?.suspend("Typing or cursor movement interrupted live insertion")
+                self?.suspend("Typing or cursor movement interrupted live insertion", byUser: true)
             }
         }
     }
@@ -276,8 +333,9 @@ final class LiveTypingSession {
         inputMonitor = nil
     }
 
-    func suspend(_ reason: String) {
+    func suspend(_ reason: String, byUser: Bool = false) {
         safePasteFallback = false
+        if byUser { interruptedByUser = true }
         if suspendedReason == nil {
             suspendedReason = reason
             DictationDiagnostics.record("insertion.suspended", ["reason": reason])
@@ -313,43 +371,141 @@ final class LiveTypingSession {
         if live { next = LiveRevision.stabilized(current: currentText, next: next) }
         let edit = LiveTextEdit.between(currentText, and: next)
         guard !edit.isEmpty else { return true }
-        let resulting = edit.applied(to: currentText)
-        if !useKeyboard, target.supportsDirectReplacement, let trackedBuffer,
-           let selection = trackedBuffer.snapshot.selection {
+        if !useKeyboard, target.supportsDirectReplacement, trackedBuffer?.snapshot.selection != nil {
             DictationDiagnostics.record("insertion.direct.attempt", ["characters": String(next.count)])
-            switch target.replace(range: trackedBuffer.replacementRange(for: edit),
-                                  with: edit.insertion, restoring: selection) {
-            case .applied:
-                var expected = trackedBuffer
-                expected.accept(resulting)
-                let observed = target.snapshot()
-                if observed != expected.snapshot, let adopted = expected.adopting(observed) {
-                    recordAdoption(expected: expected.snapshot, observed: observed)
-                    expected = adopted
-                }
-                guard observed == expected.snapshot else {
-                    DictationDiagnostics.record("insertion.direct.unconfirmed", Self.describe(observed))
-                    DictationDiagnostics.record("insertion.direct.expected", Self.describe(expected.snapshot))
-                    // A reported AX success can be ignored by an app. Do not paste a second copy.
-                    suspend("The app did not confirm the text update")
-                    safePasteFallback = currentText.isEmpty && observed == trackedBuffer.snapshot
-                    return false
-                }
-                self.trackedBuffer = expected
-                currentText = expected.text
-                DictationDiagnostics.record("insertion.direct.confirmed")
-                return true
-            case .unsupported:
-                guard target.snapshot() == trackedBuffer.snapshot else {
-                    suspend("The target changed while switching insertion methods")
-                    return false
-                }
-                useKeyboard = true
-            case .uncertain:
-                suspend("The app could not confirm the text selection")
-                return false
+            switch replaceDirectly(edit) {
+            case .confirmed: return true
+            case .failed: return false
+            case .unsupported: useKeyboard = true
             }
         }
+        return await typeInSteps(to: next)
+    }
+
+    var canRepair: Bool { !interruptedByUser && trackedBuffer != nil }
+
+    private enum RepairMethod: String { case accessibility, keyboard }
+
+    /// An editor that mangles a burst leaves a damaged copy of this dictation in the field, and live
+    /// typing stops. If the user has not typed or clicked and the text around the dictation is
+    /// untouched, rewrite just that range: in one Accessibility replacement where the app accepts
+    /// it, otherwise with keys from a caret still at the dictation's end. Each attempt is verified.
+    func repair(text: String) async -> Bool {
+        let next = preparedText(text)
+        for method in [RepairMethod.accessibility, .keyboard] {
+            guard canRepair, !Task.isCancelled, target.isFocused, let tracked = trackedBuffer else { return false }
+            let observed = target.snapshot()
+            guard let rebased = tracked.rebased(on: observed) else {
+                DictationDiagnostics.record("insertion.repair.refused", ["reason": "surroundingTextChanged"])
+                return false
+            }
+            switch method {
+            case .accessibility:
+                guard target.supportsDirectReplacement else { continue }
+            case .keyboard:
+                guard observed.selection == NSRange(location: rebased.end, length: 0) else {
+                    DictationDiagnostics.record("insertion.repair.refused", ["reason": "caretNotAtDictationEnd"])
+                    continue
+                }
+            }
+            DictationDiagnostics.record("insertion.repair.attempt", ["method": method.rawValue,
+                "fieldUTF16Length": String(rebased.text.utf16.count), "expectedUTF16Length": String(tracked.text.utf16.count)])
+            trackedBuffer = rebased
+            currentText = rebased.text
+            suspendedReason = nil
+            safePasteFallback = false
+            let edit = LiveTextEdit.between(currentText, and: next)
+            let repaired: Bool
+            if edit.isEmpty {
+                repaired = true
+            } else {
+                switch method {
+                case .accessibility: repaired = replaceDirectly(edit) == .confirmed
+                case .keyboard: repaired = await typeInSteps(to: next)
+                }
+            }
+            if repaired {
+                DictationDiagnostics.record("insertion.repair.confirmed", ["method": method.rawValue])
+                return true
+            }
+        }
+        return false
+    }
+
+    private enum DirectOutcome { case confirmed, failed, unsupported }
+
+    private func replaceDirectly(_ edit: LiveTextEdit) -> DirectOutcome {
+        guard let trackedBuffer, let selection = trackedBuffer.snapshot.selection else { return .unsupported }
+        switch target.replace(range: trackedBuffer.replacementRange(for: edit), with: edit.insertion, restoring: selection) {
+        case .applied:
+            var expected = trackedBuffer
+            expected.accept(edit.applied(to: currentText))
+            let observed = target.snapshot()
+            if observed != expected.snapshot, let adopted = expected.adopting(observed) {
+                recordAdoption(expected: expected.snapshot, observed: observed)
+                expected = adopted
+            }
+            guard observed == expected.snapshot else {
+                DictationDiagnostics.record("insertion.direct.unconfirmed", Self.describe(observed))
+                DictationDiagnostics.record("insertion.direct.expected", Self.describe(expected.snapshot))
+                // A reported AX success can be ignored by an app. Do not paste a second copy.
+                suspend("The app did not confirm the text update")
+                safePasteFallback = currentText.isEmpty && observed == trackedBuffer.snapshot
+                return .failed
+            }
+            self.trackedBuffer = expected
+            currentText = expected.text
+            DictationDiagnostics.record("insertion.direct.confirmed")
+            return .confirmed
+        case .unsupported:
+            guard target.snapshot() == trackedBuffer.snapshot else {
+                suspend("The target changed while switching insertion methods")
+                return .failed
+            }
+            return .unsupported
+        case .uncertain:
+            suspend("The app could not confirm the text selection")
+            return .failed
+        }
+    }
+
+    /// Intermediate texts on the way to `next`, each one burst away from the one before.
+    static func keyboardSteps(from current: String, to next: String) -> [String] {
+        let edit = LiveTextEdit.between(current, and: next)
+        let kept = current.count - edit.backspaces
+        var steps: [String] = []
+        var remaining = edit.backspaces
+        while remaining > maxBurstBackspaces {
+            remaining -= maxBurstBackspaces
+            steps.append(String(current.prefix(kept + remaining)))
+        }
+        let base = String(current.prefix(kept)), insertion = Array(edit.insertion)
+        var inserted = 0
+        repeat {
+            inserted = min(insertion.count, inserted + maxBurstCharacters)
+            steps.append(base + String(insertion[..<inserted]))
+        } while inserted < insertion.count
+        return steps
+    }
+
+    /// Typing a step and confirming it before the next means a mangled burst stops typing
+    /// before more is built on it, and stays small enough for a repair to fix.
+    private func typeInSteps(to next: String) async -> Bool {
+        let steps = Self.keyboardSteps(from: currentText, to: next)
+        for (index, step) in steps.enumerated() {
+            guard await typeStep(to: step) else { return false }
+            // Without readback there is no echo to wait for; give the editor a moment instead.
+            if trackedBuffer == nil, index < steps.count - 1 {
+                do { try await Task.sleep(for: .milliseconds(30)) } catch { return false }
+            }
+        }
+        return true
+    }
+
+    private func typeStep(to step: String) async -> Bool {
+        let edit = LiveTextEdit.between(currentText, and: step)
+        guard !edit.isEmpty else { return true }
+        let resulting = edit.applied(to: currentText)
         let isInitialEmptyCaret = currentText.isEmpty && trackedBuffer?.snapshot.selection == NSRange(location: 0, length: 0)
         DictationDiagnostics.record("insertion.keyboard.attempt", ["backspaces": String(edit.backspaces),
             "characters": String(edit.insertion.count)])
