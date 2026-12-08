@@ -285,7 +285,8 @@ final class LiveTypingSession {
 
     /// Bursts above these got mangled by Amp, so larger edits are typed in confirmed steps.
     static let maxBurstBackspaces = LiveRevision.maxLiveBackspaces
-    static let maxBurstCharacters = 60
+    /// One text key event carries at most 20 UTF-16 units; Amp swapped two of them in one burst.
+    static let maxBurstCharacters = 20
 
     init(target: any DictationTextTarget, preferKeyboard: Bool = true,
          assumeExistingPrecedingText: Bool = false) {
@@ -469,22 +470,24 @@ final class LiveTypingSession {
         }
     }
 
-    /// Intermediate texts on the way to `next`, each one burst away from the one before.
+    /// Intermediate texts on the way to `next`, each one burst away from the one before. A step
+    /// either deletes or types, never both: Amp applied a burst's last backspace after the text
+    /// that followed it, leaving a stray character mid-sentence and stopping live typing.
     static func keyboardSteps(from current: String, to next: String) -> [String] {
         let edit = LiveTextEdit.between(current, and: next)
         let kept = current.count - edit.backspaces
         var steps: [String] = []
         var remaining = edit.backspaces
-        while remaining > maxBurstBackspaces {
-            remaining -= maxBurstBackspaces
+        while remaining > 0 {
+            remaining -= min(remaining, maxBurstBackspaces)
             steps.append(String(current.prefix(kept + remaining)))
         }
         let base = String(current.prefix(kept)), insertion = Array(edit.insertion)
         var inserted = 0
-        repeat {
+        while inserted < insertion.count {
             inserted = min(insertion.count, inserted + maxBurstCharacters)
             steps.append(base + String(insertion[..<inserted]))
-        } while inserted < insertion.count
+        }
         return steps
     }
 
@@ -518,6 +521,12 @@ final class LiveTypingSession {
         trackedBuffer?.accept(resulting)
         currentText = resulting
         DictationDiagnostics.record("insertion.keyboard.posted")
+        // Some editors read back their placeholder once emptied, so a step that deletes the whole
+        // dictation cannot be confirmed: give the editor a moment, and let the next step verify.
+        if resulting.isEmpty, trackedBuffer?.snapshot.value?.isEmpty == true {
+            do { try await Task.sleep(for: .milliseconds(30)) } catch { return false }
+            return suspendedReason == nil
+        }
         return await confirmCurrentSnapshot(settle: true)
     }
 

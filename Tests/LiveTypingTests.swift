@@ -25,6 +25,9 @@ private final class TestTextTarget: DictationTextTarget {
     /// Mimics an editor that echoes our keys correctly, then rewrites its text from stale state.
     var corruptAfterFirstEcho: ((inout TextTargetSnapshot) -> Void)?
     private var corruptionReadsRemaining = -1
+    /// Mimics Amp applying one burst of key events out of order, as session traces showed: the
+    /// last backspace lands after the first text event, or two text events trade places.
+    var reordersBursts = false
     var snapshotReads = 0
 
     func flushEcho() {
@@ -78,8 +81,22 @@ private final class TestTextTarget: DictationTextTarget {
         let selection = current.selection!
         var before = String(value.prefix((value as NSString).substring(to: selection.location).count))
         let after = (value as NSString).substring(from: selection.location + selection.length)
-        for _ in 0..<edit.backspaces { before.removeLast() }
-        before += substituted(edit.insertion)
+        // Key events as NativeTextTarget posts them: backspaces, then text in 20-unit chunks.
+        var events: [String?] = Array(repeating: nil, count: edit.backspaces)
+        var chunk = ""
+        for character in substituted(edit.insertion) {
+            if chunk.utf16.count + String(character).utf16.count > 20 { events.append(chunk); chunk = "" }
+            chunk.append(character)
+        }
+        if !chunk.isEmpty { events.append(chunk) }
+        if reordersBursts {
+            let firstText = edit.backspaces
+            if firstText > 0, firstText < events.count { events.swapAt(firstText - 1, firstText) }
+            else if firstText == 0, events.count > 1 { events.swapAt(0, 1) }
+        }
+        for event in events {
+            if let text = event { before += text } else { before.removeLast() }
+        }
         current.value = before + after
         current.selection = NSRange(location: before.utf16.count, length: 0)
         if let mangle = mangleNextKeyboardWrite {
@@ -116,8 +133,9 @@ private final class TestTextTarget: DictationTextTarget {
     #expect(await session.update(text: "Hello 👩🏽‍💻 cafe\u{301}"))
     #expect(await session.update(text: "Hello 👩🏽‍💻 café!"))
     #expect(target.current.value == "Before Hello 👩🏽‍💻 café! after")
+    let writes = target.keyboardWrites
     #expect(await session.update(text: "Hello 👩🏽‍💻 café!"))
-    #expect(target.keyboardWrites == 2)
+    #expect(target.keyboardWrites == writes)
     #expect(target.directWrites == 0)
 }
 
@@ -593,4 +611,56 @@ private final class TestTextTarget: DictationTextTarget {
     target.current.value = "Bxfore Hello thxre frend after"
     #expect(await session.repair(text: "Hello there friend.") == false)
     #expect(target.current.value == "Bxfore Hello thxre frend after")
+}
+
+// Amp applied a revision's last backspace after the text typed behind it: Whisper turning
+// "today. So" into "today so we…" left "today. so w…", and live typing stopped mid-sentence.
+@Test @MainActor func revisionsFinishDeletingBeforeTheirReplacementIsTyped() async {
+    let target = TestTextTarget()
+    target.supportsDirectReplacement = false
+    target.current = TextTargetSnapshot(value: "", selection: NSRange(location: 0, length: 0))
+    target.reordersBursts = true
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "It ships today. So", live: true))
+    #expect(await session.update(text: "It ships today so we can test it", live: true))
+    #expect(target.current.value == "It ships today so we can test it")
+    #expect(session.suspendedReason == nil)
+    for edit in target.keyboardEdits {
+        #expect(edit.backspaces == 0 || edit.insertion.isEmpty)
+    }
+}
+
+// Amp also swapped the two text events of a 21-character insertion, putting its final "." first.
+@Test @MainActor func eachStepTypesAtMostOneTextEvent() async {
+    let target = TestTextTarget()
+    target.supportsDirectReplacement = false
+    target.current = TextTargetSnapshot(value: "", selection: NSRange(location: 0, length: 0))
+    target.reordersBursts = true
+    let session = LiveTypingSession(target: target)
+    let sentence = "This sentence is clearly longer than one key event can carry."
+    #expect(await session.update(text: sentence, live: true))
+    #expect(target.current.value == sentence)
+    #expect(session.suspendedReason == nil)
+}
+
+// The release repair retyped the same mixed burst and Amp damaged it at the same place again.
+@Test @MainActor func releaseRepairByKeysSurvivesAnEditorThatReordersBursts() async {
+    let (target, session) = await mangledSession(directReplacement: false)
+    target.reordersBursts = true
+    #expect(await session.repair(text: "Hello there friend."))
+    #expect(target.current.value == "Before Hello there friend. after")
+}
+
+// Some editors report their placeholder as the value of an empty field, so a revision that
+// deletes the whole dictation cannot be confirmed by reading it back.
+@Test @MainActor func revisingTheFirstWordInAPlaceholderFieldDoesNotSuspend() async {
+    let target = TestTextTarget()
+    target.supportsDirectReplacement = false
+    target.placeholderValue = "Message"
+    target.current = TextTargetSnapshot(value: "", selection: NSRange(location: 0, length: 0))
+    let session = LiveTypingSession(target: target)
+    #expect(await session.update(text: "I", live: true))
+    #expect(await session.update(text: "Hi there", live: true))
+    #expect(target.current.value == "Hi there")
+    #expect(session.suspendedReason == nil)
 }
